@@ -19,6 +19,7 @@ PROPERTY_KEYS = ('IsVisible', 'Available', 'title', 'artist', 'album', 'thumb',
                  'progress', 'file', 'label', 'source', 'trackid')
 DIALOG_PROPERTY = 'service.nexttrack.dialog'
 _SKIN_SUPPORT = {}
+OWN_OVERLAY_SKINS = frozenset({'skin.starlight'})
 
 # Kodi action IDs (xbmcgui.ACTION_* / Kodi's ActionIDs.h) and the action names
 # Kodi's ActionTranslator accepts in Action(<name>,<window>).  Numeric
@@ -340,10 +341,12 @@ class NextTrack:
         directories.  Present in Arctic Fuse 3 and any skin with native support.
         When found we skip the standalone dialog since the skin renders the overlay
         itself from Window(Home).Property(NextTrack.*) values.
+        Starlight draws its own Up next pill from script.starlight, so this
+        service must add no dialog or toast there either.
         """
         skin_dir = xbmcvfs.translatePath('special://skin/')
         if skin_dir not in _SKIN_SUPPORT:
-            _SKIN_SUPPORT[skin_dir] = any(
+            _SKIN_SUPPORT[skin_dir] = os.path.basename(os.path.normpath(skin_dir)) in OWN_OVERLAY_SKINS or any(
                 os.path.exists(os.path.join(skin_dir, res_dir, 'script-nexttrack-nexttrack.xml'))
                 for res_dir in ('xml', '1080i', '1080p', '720p', '720i')
             )

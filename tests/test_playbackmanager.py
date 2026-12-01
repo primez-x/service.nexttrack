@@ -1,5 +1,6 @@
 from __future__ import absolute_import, division, unicode_literals
 
+import os
 import importlib
 import json
 import sys
@@ -1031,6 +1032,16 @@ class NextTrackDialogTests(unittest.TestCase):
                 probes = exists.call_count
                 self.assertFalse(self.nexttrack.NextTrack._skin_has_nexttrack_support())
                 self.assertEqual(exists.call_count, probes)
+
+    def test_starlight_owns_the_end_of_track_overlay(self):
+        """Starlight draws its own Up next pill; a second toast or dialog duplicates the track."""
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        with TemporaryDirectory() as temporary:
+            skin = Path(temporary) / 'addons' / 'skin.starlight'
+            skin.mkdir(parents=True)
+            with patch.object(self.nexttrack.xbmcvfs, 'translatePath', return_value=str(skin) + os.sep):
+                self.assertTrue(self.nexttrack.NextTrack._skin_has_nexttrack_support())
 
     def test_action_ids_match_kodi_action_names(self):
         expected = {
