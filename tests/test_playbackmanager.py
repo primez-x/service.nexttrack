@@ -164,8 +164,9 @@ def load_playbackmanager_subject():
         def set_progress_step_size(self, step_size):
             self.progress_step_size = step_size
 
-        def show(self):
+        def show(self, remaining=None):
             self.shown = True
+            self.initial_remaining = remaining
 
         def close(self):
             self.close_calls += 1

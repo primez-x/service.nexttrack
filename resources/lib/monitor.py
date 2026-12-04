@@ -10,12 +10,18 @@ from nexttrack import clear_properties
 from playbackmanager import POPUP_ABORTED, POPUP_CLOSED, PlaybackManager
 from player import get_player
 from statichelper import to_unicode
-from utils import decode_json, get_property, get_setting_bool, kodi_version_major, log as ulog
+from utils import clear_setting_cache, decode_json, get_property, get_setting_bool, kodi_version_major, log as ulog
 
 
 # Nothing queued after this track yet: SpotifyKodiConnect appends later
 # playlist pages and autoplay suggestions in the background, so look again.
 NO_NEXT_RETRY_SECS = 3
+PLAYLIST_CHANGE_METHODS = frozenset((
+    'Playlist.OnAdd',
+    'Playlist.OnRemove',
+    'Playlist.OnClear',
+    'Player.OnPropertyChanged',
+))
 
 
 class NextTrackMonitor(Monitor):
@@ -26,7 +32,7 @@ class NextTrackMonitor(Monitor):
     def __init__(self):
         self.player = get_player()
         self.api = Api()
-        self.playback_manager = PlaybackManager()
+        self.playback_manager = PlaybackManager(monitor=self)
         Monitor.__init__(self)
 
     def log(self, msg, level=1, *args):  # pylint: disable=keyword-arg-before-vararg
@@ -39,7 +45,7 @@ class NextTrackMonitor(Monitor):
         self.log('Service started', 0)
         # A previous instance killed during a countdown (add-on update, crash)
         # leaves the skin's global Next Track overlay visible
-        clear_properties()
+        clear_properties(force_all=True)
 
         while not self.abortRequested():
             # _check_playback stretches this (up to 10s) while a track is
@@ -61,7 +67,7 @@ class NextTrackMonitor(Monitor):
     def _reset_after_error(self):
         """Best-effort cleanup after an unexpected error in the service loop."""
         for cleanup in (self.player.disable_tracking,
-                        clear_properties,
+                        lambda: clear_properties(force_all=True),
                         self.player.reset_queue,
                         self.api.reset_addon_data):
             try:
@@ -74,9 +80,18 @@ class NextTrackMonitor(Monitor):
         if not self.player.is_tracking():
             return
 
-        if get_setting_bool('disableNextTrack'):
+        if get_setting_bool('disableNextTrack', cache=True):
             self.player.disable_tracking()
             clear_properties()
+            return
+
+        player_state = getattr(self.player, 'state', None)
+        if player_state is not None and player_state.pause:
+            return
+
+        now = time.monotonic()
+        if now < self._retry_at:
+            self._poll_delay = min(NO_NEXT_RETRY_SECS, max(1, self._retry_at - now))
             return
 
         if bool(get_property('PseudoTVRunning') == 'True'):
@@ -130,11 +145,9 @@ class NextTrackMonitor(Monitor):
         notification_time = self.api.notification_time(total_time=total_time)
         if total_time - play_time > notification_time:
             # Nothing can happen until the notification window: poll again
-            # shortly before it (capped so seeks are noticed within ~10s)
+            # shortly before the window (capped so seeks are noticed within ~10s)
             remaining = total_time - play_time - notification_time
             self._poll_delay = min(10, max(1, remaining))
-            return
-        if time.monotonic() < self._retry_at:
             return
 
         self.player.set_last_file(current_file)
@@ -143,9 +156,9 @@ class NextTrackMonitor(Monitor):
         if result == POPUP_ABORTED or (
                 result == POPUP_CLOSED and self._is_playing_file(current_file)):
             # Popup closed because the user sought back out of the trigger
-            # zone, or the playlist changed under it (shuffle toggled, a song
-            # inserted to play next) while this song plays on: forget this
-            # file so the overlay re-arms and announces what plays next now.
+            # zone, or the playlist changed under the overlay (shuffle toggled,
+            # a song inserted to play next) while this song plays on: forget
+            # this file so the overlay re-arms and announces what plays next now.
             self.player.set_last_file(None)
             return
         if result is None:
@@ -164,8 +177,20 @@ class NextTrackMonitor(Monitor):
         except RuntimeError:
             return False
 
+    def onSettingsChanged(self):  # pylint: disable=invalid-name
+        """Clear cached add-on settings when configuration changes."""
+        clear_setting_cache()
+
     def onNotification(self, sender, method, data):  # pylint: disable=invalid-name
-        """Notification event handler for accepting data from add-ons."""
+        """Notification event handler for playlist changes and add-on data."""
+        if method in PLAYLIST_CHANGE_METHODS:
+            player_state = getattr(self.player, 'state', None)
+            if player_state is not None:
+                player_state.playlist_dirty = True
+            if method == 'Playlist.OnAdd':
+                self._retry_at = 0.0
+            return
+
         if not method.endswith('nexttrack_data'):
             return
 
@@ -178,3 +203,4 @@ class NextTrackMonitor(Monitor):
         self.api.addon_data_received(decoded_data, encoding=encoding)
         self.player.enable_tracking()
         self.player.reset_queue()
+        self._retry_at = 0.0

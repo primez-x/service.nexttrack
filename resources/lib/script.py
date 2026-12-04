@@ -4,16 +4,17 @@
 
 from __future__ import absolute_import, division, unicode_literals
 
-import xbmc
-from nexttrack import NextTrack
-from utils import calculate_progress_steps, get_setting_int
-from xbmc import Monitor, executebuiltin
-
 
 def test_popup(_window_arg=None):
     """Show a demo Next Track widget using the property-based overlay."""
+    from xbmc import Monitor, executebuiltin
+    from nexttrack import NextTrack
+    from utils import calculate_progress_steps, get_setting_int
+
     executebuiltin("Dialog.Close(addonsettings,true)")
-    xbmc.sleep(300)
+    monitor = Monitor()
+    if monitor.waitForAbort(0.3):
+        return
 
     nt = NextTrack()
     nt.set_item(
@@ -32,23 +33,26 @@ def test_popup(_window_arg=None):
             "runtime": 354,
         }
     )
-    wait_s = 0.1
+    wait_s = 0.25
     duration = get_setting_int('notificationSeconds', 10)
     nt.set_progress_step_size(calculate_progress_steps(duration, wait_s))
-    nt.show()
+    aborted = False
+    try:
+        nt.show(remaining=duration)
+        step = 0
+        timeout_steps = int(duration / wait_s)
+        while step < timeout_steps and not monitor.abortRequested():
+            if monitor.waitForAbort(wait_s):
+                aborted = True
+                break
+            step += 1
+            remaining = max(0, duration - int(step * wait_s))
+            nt.update_progress_control(remaining=remaining, runtime=remaining, period=duration)
+    finally:
+        nt.close()
 
-    step = 0
-    timeout_steps = int(duration / wait_s)
-    monitor = Monitor()
-    while step < timeout_steps and not monitor.abortRequested():
-        monitor.waitForAbort(wait_s)
-        remaining = max(0, duration - int(step * wait_s))
-        nt.update_progress_control(remaining=remaining, runtime=remaining)
-        step += 1
-
-    nt.close()
-
-    executebuiltin("Addon.OpenSettings(service.nexttrack)")
+    if not aborted and not monitor.abortRequested():
+        executebuiltin("Addon.OpenSettings(service.nexttrack)")
 
 
 def open_settings():

@@ -2,8 +2,8 @@
 # GNU General Public License v2.0 (see COPYING or https://www.gnu.org/licenses/gpl-2.0.txt)
 
 from __future__ import absolute_import, division, unicode_literals
-from xbmc import sleep, PLAYLIST_VIDEO, PLAYLIST_MUSIC
-from utils import event, get_int, get_property, get_setting_bool, get_setting_int, jsonrpc, log as ulog
+from xbmc import PlayList, PLAYLIST_VIDEO, PLAYLIST_MUSIC
+from utils import event, get_int, get_property, get_setting_int, jsonrpc, log as ulog
 
 
 class Api:
@@ -11,6 +11,7 @@ class Api:
     _shared_state = {}
     _playerid_cache = None
     _playlistid_cache = None
+    _ART_KEYS = ('thumb', 'poster', 'icon', 'fanart', 'landscape', 'clearart', 'clearlogo')
     # Playlist ID and identity of the confirmed add-on-owned entry.
     queued_item = None
 
@@ -198,21 +199,130 @@ class Api:
             }
         )
 
-    def get_next_in_playlist(self, position):
-        result = jsonrpc(method='Playlist.GetItems', params={
-            'playlistid': Api.get_playlistid(),
-            'limits': {'start': position, 'end': position + 1},
-            'properties': ['art', 'dateadded', 'file', 'lastplayed',
-                           'playcount', 'rating', 'runtime', 'title',
-                           'artist', 'album', 'track', 'year', 'duration'],
-        })
+    @staticmethod
+    def _call_tag(tag, method_name, default):
+        method = getattr(tag, method_name, None)
+        if not callable(method):
+            return default
+        try:
+            return method()
+        except (RuntimeError, TypeError, ValueError, AttributeError):
+            return default
 
-        item = result.get('result', {}).get('items')
+    @staticmethod
+    def _fetch_song_art(songid):
+        """Fetch artwork from the audio library for a song with empty playlist art."""
+        try:
+            result = jsonrpc(method='AudioLibrary.GetSongDetails', params={
+                'songid': songid,
+                'properties': ['art'],
+            })
+        except (RuntimeError, TypeError, ValueError):
+            return {}
+        if not isinstance(result, dict) or 'error' in result:
+            return {}
+        details = result.get('result', {}).get('songdetails', {})
+        art = details.get('art') if isinstance(details, dict) else None
+        return art if isinstance(art, dict) else {}
+
+    def _get_playlist_item_direct(self, playlistid, position):
+        """Read a playlist entry in O(1) via xbmc.PlayList[position]."""
+        try:
+            playlist = PlayList(playlistid)
+            if position < 0 or position >= playlist.size():
+                return None
+            list_item = playlist[position]
+        except (IndexError, RuntimeError, TypeError, AttributeError):
+            return None
+        if list_item is None:
+            return None
+
+        try:
+            file_path = list_item.getPath() or ''
+            label = list_item.getLabel() or ''
+        except (RuntimeError, TypeError, AttributeError):
+            return None
+
+        art = {}
+        get_art = getattr(list_item, 'getArt', None)
+        if callable(get_art):
+            for key in self._ART_KEYS:
+                try:
+                    value = get_art(key)
+                except (RuntimeError, TypeError, ValueError):
+                    value = ''
+                if value:
+                    art[key] = value
+
+        title = ''
+        artist = ''
+        album = ''
+        duration = 0
+        year = 0
+        rating = None
+        playcount = 0
+        dbid = -1
+
+        get_tag = getattr(list_item, 'getMusicInfoTag', None)
+        if callable(get_tag):
+            try:
+                tag = get_tag()
+            except (RuntimeError, TypeError, AttributeError):
+                tag = None
+            if tag is not None:
+                title = self._call_tag(tag, 'getTitle', '') or ''
+                artist = self._call_tag(tag, 'getArtist', '') or ''
+                album = self._call_tag(tag, 'getAlbum', '') or ''
+                duration = get_int(self._call_tag(tag, 'getDuration', 0), default=0)
+                year = get_int(self._call_tag(tag, 'getYear', 0), default=0)
+                rating = self._call_tag(tag, 'getRating', None)
+                playcount = get_int(self._call_tag(tag, 'getPlayCount', 0), default=0)
+                dbid = get_int(self._call_tag(tag, 'getDbId', -1), default=-1)
+
+        if not file_path and not label and not title and dbid <= 0:
+            return None
+
+        if playlistid == PLAYLIST_MUSIC and not art and dbid > 0:
+            art = self._fetch_song_art(dbid)
+
+        return {
+            'id': dbid if dbid > 0 else -1,
+            'file': file_path,
+            'label': label,
+            'title': title or label,
+            'artist': artist,
+            'album': album,
+            'duration': duration,
+            'runtime': duration,
+            'year': year if year > 0 else '',
+            'rating': rating,
+            'playcount': playcount,
+            'art': art,
+        }
+
+    @staticmethod
+    def _get_playlist_item_rpc(playlistid, position):
+        """Fallback playlist lookup via Playlist.GetItems JSON-RPC."""
+        result = jsonrpc(method='Playlist.GetItems', params={
+            'playlistid': playlistid,
+            'limits': {'start': position, 'end': position + 1},
+            'properties': ['art', 'file', 'playcount', 'rating', 'runtime',
+                           'title', 'artist', 'album', 'year', 'duration'],
+        })
+        items = result.get('result', {}).get('items')
+        if not items:
+            return None
+        return items[0]
+
+    def get_next_in_playlist(self, position):
+        playlistid = Api.get_playlistid()
+        item = self._get_playlist_item_direct(playlistid, position)
+        if item is None:
+            item = self._get_playlist_item_rpc(playlistid, position)
 
         if not item:
             self.log('Error: no next item found in playlist', 1)
             return None
-        item = item[0]
 
         if not item.get('title'):
             item['title'] = item.get('label', '')
@@ -227,36 +337,56 @@ class Api:
 
     @staticmethod
     def _merge_spotify_hook_properties(item):
-        """Use SpotifyKodiConnect's skin hook properties when JSON-RPC is sparse."""
+        """Use SpotifyKodiConnect skin hook properties when playlist metadata is sparse."""
         item_file = item.get('file') or ''
         spotify_file = get_property('Spotify.NextTrackFile')
         if spotify_file and item_file and spotify_file != item_file:
             return
 
-        if not item.get('title') and get_property('Spotify.NextTrackTitle'):
-            item['title'] = get_property('Spotify.NextTrackTitle')
-        if not item.get('label') and get_property('Spotify.NextTrackTitle'):
-            item['label'] = get_property('Spotify.NextTrackTitle')
-        if not item.get('artist') and get_property('Spotify.NextTrackArtist'):
-            item['artist'] = get_property('Spotify.NextTrackArtist')
-        if not item.get('album') and get_property('Spotify.NextTrackAlbum'):
-            item['album'] = get_property('Spotify.NextTrackAlbum')
-        if not item.get('duration') and get_property('Spotify.NextTrackDuration'):
-            item['duration'] = get_int(get_property('Spotify.NextTrackDuration'), default=0)
+        if not item.get('title') or not item.get('label'):
+            spotify_title = get_property('Spotify.NextTrackTitle')
+            if spotify_title:
+                if not item.get('title'):
+                    item['title'] = spotify_title
+                if not item.get('label'):
+                    item['label'] = spotify_title
+        if not item.get('artist'):
+            spotify_artist = get_property('Spotify.NextTrackArtist')
+            if spotify_artist:
+                item['artist'] = spotify_artist
+        if not item.get('album'):
+            spotify_album = get_property('Spotify.NextTrackAlbum')
+            if spotify_album:
+                item['album'] = spotify_album
+        if not item.get('duration'):
+            spotify_duration = get_property('Spotify.NextTrackDuration')
+            if spotify_duration:
+                item['duration'] = get_int(spotify_duration, default=0)
 
         art = item.get('art') or {}
         if not isinstance(art, dict):
             art = {}
-        hook_art = {
-            'thumb': get_property('Spotify.NextTrackThumb'),
-            'poster': get_property('Spotify.NextTrackThumb'),
-            'icon': get_property('Spotify.NextTrackThumb'),
-            'fanart': get_property('Spotify.NextTrackFanart'),
-            'landscape': get_property('Spotify.NextTrackFanart') or get_property('Spotify.NextTrackThumb'),
-        }
-        for key, value in hook_art.items():
-            if value and not art.get(key):
-                art[key] = value
+        need_thumb = not (art.get('thumb') and art.get('poster') and art.get('icon'))
+        need_fanart = not (art.get('fanart') and art.get('landscape'))
+        spotify_thumb = None
+        if need_thumb:
+            spotify_thumb = get_property('Spotify.NextTrackThumb')
+            if spotify_thumb:
+                for key in ('thumb', 'poster', 'icon'):
+                    if not art.get(key):
+                        art[key] = spotify_thumb
+        if need_fanart:
+            spotify_fanart = get_property('Spotify.NextTrackFanart')
+            if spotify_fanart and not art.get('fanart'):
+                art['fanart'] = spotify_fanart
+            if not art.get('landscape'):
+                landscape = spotify_fanart
+                if not landscape:
+                    if spotify_thumb is None:
+                        spotify_thumb = get_property('Spotify.NextTrackThumb')
+                    landscape = spotify_thumb
+                if landscape:
+                    art['landscape'] = landscape
         item['art'] = art
 
     @staticmethod
@@ -314,4 +444,4 @@ class Api:
         if total_time and notification_offset is not None:
             return total_time - notification_offset
 
-        return get_setting_int('notificationSeconds', 15)
+        return get_setting_int('notificationSeconds', 15, cache=True)

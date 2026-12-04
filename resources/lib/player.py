@@ -2,9 +2,10 @@
 # GNU General Public License v2.0 (see COPYING or https://www.gnu.org/licenses/gpl-2.0.txt)
 
 from __future__ import absolute_import, division, unicode_literals
-from xbmc import Player, Monitor
+from xbmc import Player
 from api import Api
 from state import State
+from utils import get_setting_bool
 
 
 class NextTrackPlayer(Player):
@@ -15,7 +16,6 @@ class NextTrackPlayer(Player):
     def __init__(self):
         self.api = Api()
         self.state = State()
-        self.monitor = Monitor()
         Player.__init__(self)
 
     def set_last_file(self, filename):
@@ -46,6 +46,10 @@ class NextTrackPlayer(Player):
             return
         # The new stream consumes the handoff. The final track must clean up.
         self.state.playing_next = False
+        if get_setting_bool('disableNextTrack', cache=True):
+            self.state.track = False
+            self.reset_queue()
+            return
         self.state.track = True
         self.reset_queue()
 

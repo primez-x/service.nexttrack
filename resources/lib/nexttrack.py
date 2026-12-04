@@ -8,7 +8,7 @@ import xbmc
 import xbmcgui
 import xbmcvfs
 from statichelper import from_unicode
-from utils import addon_path, localize, localize_time, set_property, clear_property
+from utils import addon_path, clear_property, get_property, localize, localize_time, set_property
 
 PROP_PREFIX = 'NextTrack.'
 
@@ -19,6 +19,7 @@ PROPERTY_KEYS = ('IsVisible', 'Available', 'title', 'artist', 'album', 'thumb',
                  'progress', 'file', 'label', 'source', 'trackid')
 DIALOG_PROPERTY = 'service.nexttrack.dialog'
 _SKIN_SUPPORT = {}
+_PUBLISHED_KEYS = set()
 OWN_OVERLAY_SKINS = frozenset({'skin.starlight'})
 
 # Kodi action IDs (xbmcgui.ACTION_* / Kodi's ActionIDs.h) and the action names
@@ -85,11 +86,43 @@ ACTION_ID_TO_NAME = dict(
 )
 
 
-def clear_properties():
-    """Clear every Next Track Home window property so no skin overlay lingers."""
-    clear_property(DIALOG_PROPERTY)
-    for key in PROPERTY_KEYS:
-        clear_property(PROP_PREFIX + key)
+def skin_owns_overlay():
+    """Return True when the active skin draws a native overlay without NextTrack properties."""
+    skin_dir = xbmcvfs.translatePath('special://skin/')
+    return os.path.basename(os.path.normpath(skin_dir)) in OWN_OVERLAY_SKINS
+
+
+def _set_home_property(full_key, value):
+    """Set a non-empty Home property; clear an empty value only if published."""
+    text = '' if value is None else from_unicode(str(value))
+    if text:
+        set_property(full_key, text)
+        _PUBLISHED_KEYS.add(full_key)
+    elif full_key in _PUBLISHED_KEYS:
+        clear_property(full_key)
+        _PUBLISHED_KEYS.discard(full_key)
+
+
+def clear_properties(force_all=False):
+    """Clear published Next Track Home window properties, or sweep all keys when needed."""
+    if force_all:
+        _PUBLISHED_KEYS.clear()
+        clear_property(DIALOG_PROPERTY)
+        for key in PROPERTY_KEYS:
+            clear_property(PROP_PREFIX + key)
+        return
+    if _PUBLISHED_KEYS:
+        keys = tuple(_PUBLISHED_KEYS)
+        _PUBLISHED_KEYS.clear()
+        for full_key in keys:
+            clear_property(full_key)
+        return
+    if (get_property(PROP_PREFIX + 'IsVisible')
+            or get_property(PROP_PREFIX + 'Available')
+            or get_property(DIALOG_PROPERTY)):
+        clear_property(DIALOG_PROPERTY)
+        for key in PROPERTY_KEYS:
+            clear_property(PROP_PREFIX + key)
 
 
 def _join_artist(value):
@@ -120,26 +153,24 @@ class NextTrackDialog(xbmcgui.WindowXMLDialog):
               # args passed at instantiation time; do not forward here.
         self._underlying_window_id = None
         self._underlying_dialog_id = None
+        self._last_remaining = None
 
     def set_underlying_window_id(self, window_id, dialog_id=None):
         """Store the window ID of the underlying window for action dispatch."""
         self._underlying_window_id = window_id
         self._underlying_dialog_id = dialog_id
 
-    def set_item(self, item):
+    def set_item(self, item, remaining=None):
         """Populate artwork and metadata properties before show()."""
         art = item.get('art', {}) or {}
-        self.setProperty('landscape', _art_value(art, 'landscape', 'fanart', 'thumb', 'poster', 'icon'))
-        self.setProperty('fanart', _art_value(art, 'fanart', 'landscape', 'thumb', 'poster', 'icon'))
         self.setProperty('thumb', _art_value(art, 'thumb', 'poster', 'icon', 'fanart', 'landscape'))
-
         self.setProperty('artist', _join_artist(item.get('artist', '')))
         self.setProperty('title', item.get('title', '') or item.get('label', ''))
         self.setProperty('album', item.get('album', ''))
-        year = item.get('year') or ''
-        self.setProperty('year', from_unicode(str(year)))
-        # Initialise progress at 100 so the circle ring starts full
-        self.setProperty('progress', '100')
+        if remaining is not None:
+            remaining_int = int(max(0, remaining))
+            self._last_remaining = remaining_int
+            self.setProperty('remaining', from_unicode('%02d' % remaining_int))
 
     def onAction(self, action):
         """Forward input to the underlying window so this overlay stays passive."""
@@ -163,14 +194,13 @@ class NextTrackDialog(xbmcgui.WindowXMLDialog):
                 # the way instead of swallowing it for the whole countdown
                 self.close()
 
-    def update_display(self, percent, remaining=None, endtime=None):
-        """Update the progress ring, progress bar, and countdown label."""
-        # Update circle ring image (Window.Property(progress) maps to p0.png-p100.png)
-        self.setProperty('progress', str(int(percent)))
+    def update_display(self, percent=None, remaining=None, endtime=None):  # pylint: disable=unused-argument
+        """Update the countdown label when the displayed second changes."""
         if remaining is not None:
-            self.setProperty('remaining', from_unicode('%02d' % remaining))
-        if endtime is not None:
-            self.setProperty('endtime', endtime)
+            remaining_int = int(max(0, remaining))
+            if remaining_int != self._last_remaining:
+                self._last_remaining = remaining_int
+                self.setProperty('remaining', from_unicode('%02d' % remaining_int))
 
 
 class NextTrack:
@@ -190,8 +220,10 @@ class NextTrack:
         self.cancel = False
         self.progress_step_size = 0
         self.current_progress_percent = 100
+        self._last_progress = None
         self._last_remaining = None
         self._last_endtime = None
+        self._last_endtime_minute = None
         self._dialog = None
         self.source = ''
 
@@ -204,12 +236,18 @@ class NextTrack:
     def set_source(self, source):
         self.source = source or ''
 
-    def show(self):
+    def show(self, remaining=None):
         """Publish track info and show the overlay."""
         self._set_info()
-        set_property(PROP_PREFIX + 'progress', '100')
-        set_property(PROP_PREFIX + 'IsVisible', 'true')
-        set_property(DIALOG_PROPERTY, 'true')
+        self._last_progress = 100
+        _set_home_property(PROP_PREFIX + 'progress', '100')
+        remaining_int = None
+        if remaining is not None:
+            remaining_int = int(max(0, remaining))
+            self._last_remaining = remaining_int
+            _set_home_property(PROP_PREFIX + 'remaining', from_unicode('%02d' % remaining_int))
+        _set_home_property(PROP_PREFIX + 'IsVisible', 'true')
+        _set_home_property(DIALOG_PROPERTY, 'true')
 
         # Open the standalone dialog for skins that don't provide their own overlay
         if not self._skin_has_nexttrack_support():
@@ -220,7 +258,7 @@ class NextTrack:
                 self._dialog = NextTrackDialog(
                     'script-nexttrack-nexttrack.xml', addon_path(), 'default', '1080i'
                 )
-                self._dialog.set_item(self.item or {})
+                self._dialog.set_item(self.item or {}, remaining=remaining_int)
                 self._dialog.set_underlying_window_id(
                     xbmcgui.getCurrentWindowId(),
                     self._current_dialog_id(),
@@ -267,28 +305,28 @@ class NextTrack:
         item = self.item or {}
 
         art = item.get('art', {}) or {}
-        set_property(PROP_PREFIX + 'fanart', _art_value(art, 'fanart', 'landscape', 'thumb', 'poster', 'icon'))
-        set_property(PROP_PREFIX + 'landscape', _art_value(art, 'landscape', 'fanart', 'thumb', 'poster', 'icon'))
-        set_property(PROP_PREFIX + 'clearart', art.get('clearart', ''))
-        set_property(PROP_PREFIX + 'clearlogo', art.get('clearlogo', ''))
-        set_property(PROP_PREFIX + 'poster', _art_value(art, 'poster', 'thumb', 'icon', 'fanart', 'landscape'))
-        set_property(PROP_PREFIX + 'thumb', _art_value(art, 'thumb', 'poster', 'icon', 'fanart', 'landscape'))
+        _set_home_property(PROP_PREFIX + 'fanart', _art_value(art, 'fanart', 'landscape', 'thumb', 'poster', 'icon'))
+        _set_home_property(PROP_PREFIX + 'landscape', _art_value(art, 'landscape', 'fanart', 'thumb', 'poster', 'icon'))
+        _set_home_property(PROP_PREFIX + 'clearart', art.get('clearart', ''))
+        _set_home_property(PROP_PREFIX + 'clearlogo', art.get('clearlogo', ''))
+        _set_home_property(PROP_PREFIX + 'poster', _art_value(art, 'poster', 'thumb', 'icon', 'fanart', 'landscape'))
+        _set_home_property(PROP_PREFIX + 'thumb', _art_value(art, 'thumb', 'poster', 'icon', 'fanart', 'landscape'))
 
         title = item.get('title', '') or item.get('label', '')
         artist = _join_artist(item.get('artist', ''))
         album = item.get('album', '')
 
-        set_property(PROP_PREFIX + 'artist', artist)
-        set_property(PROP_PREFIX + 'album', album)
-        set_property(PROP_PREFIX + 'title', title)
-        set_property(PROP_PREFIX + 'label', item.get('label', '') or title)
-        set_property(PROP_PREFIX + 'file', item.get('file', ''))
-        set_property(PROP_PREFIX + 'source', self.source)
-        set_property(PROP_PREFIX + 'trackid', item.get('trackid', '') or item.get('id', ''))
-        set_property(PROP_PREFIX + 'Available', 'true')
+        _set_home_property(PROP_PREFIX + 'artist', artist)
+        _set_home_property(PROP_PREFIX + 'album', album)
+        _set_home_property(PROP_PREFIX + 'title', title)
+        _set_home_property(PROP_PREFIX + 'label', item.get('label', '') or title)
+        _set_home_property(PROP_PREFIX + 'file', item.get('file', ''))
+        _set_home_property(PROP_PREFIX + 'source', self.source)
+        _set_home_property(PROP_PREFIX + 'trackid', item.get('trackid', '') or item.get('id', ''))
+        _set_home_property(PROP_PREFIX + 'Available', 'true')
 
         year = item.get('year') or ''
-        set_property(PROP_PREFIX + 'year', from_unicode(str(year)))
+        _set_home_property(PROP_PREFIX + 'year', year)
 
         rating_val = item.get('rating')
         if rating_val is None:
@@ -298,12 +336,12 @@ class NextTrack:
                 rating = str(round(float(rating_val), 1))
             except (TypeError, ValueError):
                 rating = from_unicode('%s' % rating_val)
-        set_property(PROP_PREFIX + 'rating', rating)
+        _set_home_property(PROP_PREFIX + 'rating', rating)
 
-        set_property(PROP_PREFIX + 'playcount', from_unicode(str(item.get('playcount', 0))))
+        _set_home_property(PROP_PREFIX + 'playcount', item.get('playcount', 0))
 
         runtime = item.get('runtime') or item.get('duration') or 0
-        set_property(PROP_PREFIX + 'runtime', from_unicode(str(runtime)))
+        _set_home_property(PROP_PREFIX + 'runtime', runtime)
 
     def update_progress_control(self, remaining=None, runtime=None, period=None):
         if remaining is not None and period:
@@ -312,20 +350,33 @@ class NextTrack:
         else:
             self.current_progress_percent = max(0, self.current_progress_percent - self.progress_step_size)
         percent = int(self.current_progress_percent)
-        set_property(PROP_PREFIX + 'progress', str(percent))
+        if percent != self._last_progress:
+            self._last_progress = percent
+            _set_home_property(PROP_PREFIX + 'progress', str(percent))
 
-        endtime_str = None
-        if remaining is not None and remaining != self._last_remaining:
-            self._last_remaining = remaining
-            set_property(PROP_PREFIX + 'remaining', from_unicode('%02d' % remaining))
+        remaining_int = None
+        remaining_changed = False
+        if remaining is not None:
+            remaining_int = int(max(0, remaining))
+            if remaining_int != self._last_remaining:
+                self._last_remaining = remaining_int
+                remaining_changed = True
+                _set_home_property(PROP_PREFIX + 'remaining', from_unicode('%02d' % remaining_int))
+
         if runtime is not None:
-            endtime_str = from_unicode(localize_time(datetime.now() + timedelta(seconds=runtime)))
-            if endtime_str != self._last_endtime:
-                self._last_endtime = endtime_str
-                set_property(PROP_PREFIX + 'endtime', endtime_str)
+            now = datetime.now()
+            current_minute = (now.year, now.month, now.day, now.hour, now.minute)
+            if (self._last_endtime is None
+                    or remaining_changed
+                    or current_minute != self._last_endtime_minute):
+                self._last_endtime_minute = current_minute
+                endtime_str = from_unicode(localize_time(now + timedelta(seconds=runtime)))
+                if endtime_str != self._last_endtime:
+                    self._last_endtime = endtime_str
+                    _set_home_property(PROP_PREFIX + 'endtime', endtime_str)
 
-        if self._dialog:
-            self._dialog.update_display(percent, remaining, endtime_str)
+        if self._dialog and remaining_changed:
+            self._dialog.update_display(remaining=remaining_int)
 
     def set_cancel(self, cancel):
         self.cancel = cancel

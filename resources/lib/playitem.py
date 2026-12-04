@@ -21,11 +21,16 @@ class PlayItem:
     def log(self, msg, level=2, *args):  # pylint: disable=keyword-arg-before-vararg
         ulog(msg, *args, name=self.__class__.__name__, level=level)
 
-    def get_playlist_position(self):
-        """Playlist position Kodi plays next, or None when it plays nothing next."""
+    def get_playlist(self):
+        """Return a Kodi PlayList handle for the active playlist."""
+        return PlayList(self.api.get_playlistid())
+
+    def get_playlist_position(self, playlist=None):
+        """Playlist position Kodi plays next, or None when no item follows."""
         if getCondVisibility('Playlist.IsRepeatOne'):
             return None  # the same song again
-        playlist = PlayList(self.api.get_playlistid())
+        if playlist is None:
+            playlist = self.get_playlist()
         position = playlist.getposition()
         size = playlist.size()
         if size > 1 and position < (size - 1):
@@ -34,14 +39,25 @@ class PlayItem:
             return 0  # repeat all wraps around
         return None
 
-    def get_playlist_file(self, position):
+    def get_playlist_file(self, position, playlist=None):
         """File of the playlist item at position, or None."""
         if position is None:
             return None
+        if playlist is None:
+            playlist = self.get_playlist()
         try:
-            return PlayList(self.api.get_playlistid())[position].getPath()
+            return playlist[position].getPath()
         except (IndexError, RuntimeError, TypeError, AttributeError):
             return None
+
+    def get_playlist_next_info(self, playlist=None):
+        """Return (next_position, next_file) using one PlayList instance."""
+        if playlist is None:
+            playlist = self.get_playlist()
+        position = self.get_playlist_position(playlist=playlist)
+        if position is None:
+            return None, None
+        return position, self.get_playlist_file(position, playlist=playlist)
 
     def get_next(self):
         """Get next track to play, based on current music source."""
