@@ -226,7 +226,15 @@ class Api:
         return art if isinstance(art, dict) else {}
 
     def _get_playlist_item_direct(self, playlistid, position):
-        """Read a playlist entry in O(1) via xbmc.PlayList[position]."""
+        """
+        Read a music playlist entry in O(1) via xbmc.PlayList[position].
+
+        Return None unless the entry is a music item with a music tag title, so the JSON-RPC lookup
+        handles video playlist items and untagged items. Reading the music tag of a video item
+        would also allocate an empty music tag on the live playlist item.
+        """
+        if playlistid != PLAYLIST_MUSIC:
+            return None
         try:
             playlist = PlayList(playlistid)
             if position < 0 or position >= playlist.size():
@@ -254,42 +262,32 @@ class Api:
                 if value:
                     art[key] = value
 
-        title = ''
-        artist = ''
-        album = ''
-        duration = 0
-        year = 0
-        rating = None
-        playcount = 0
-        dbid = -1
-
         get_tag = getattr(list_item, 'getMusicInfoTag', None)
-        if callable(get_tag):
-            try:
-                tag = get_tag()
-            except (RuntimeError, TypeError, AttributeError):
-                tag = None
-            if tag is not None:
-                title = self._call_tag(tag, 'getTitle', '') or ''
-                artist = self._call_tag(tag, 'getArtist', '') or ''
-                album = self._call_tag(tag, 'getAlbum', '') or ''
-                duration = get_int(self._call_tag(tag, 'getDuration', 0), default=0)
-                year = get_int(self._call_tag(tag, 'getYear', 0), default=0)
-                rating = self._call_tag(tag, 'getRating', None)
-                playcount = get_int(self._call_tag(tag, 'getPlayCount', 0), default=0)
-                dbid = get_int(self._call_tag(tag, 'getDbId', -1), default=-1)
-
-        if not file_path and not label and not title and dbid <= 0:
+        if not callable(get_tag):
             return None
+        try:
+            tag = get_tag()
+        except (RuntimeError, TypeError, AttributeError):
+            return None
+        title = self._call_tag(tag, 'getTitle', '') if tag is not None else ''
+        if not title:
+            return None
+        artist = self._call_tag(tag, 'getArtist', '') or ''
+        album = self._call_tag(tag, 'getAlbum', '') or ''
+        duration = get_int(self._call_tag(tag, 'getDuration', 0), default=0)
+        year = get_int(self._call_tag(tag, 'getYear', 0), default=0)
+        rating = self._call_tag(tag, 'getRating', None)
+        playcount = get_int(self._call_tag(tag, 'getPlayCount', 0), default=0)
+        dbid = get_int(self._call_tag(tag, 'getDbId', -1), default=-1)
 
-        if playlistid == PLAYLIST_MUSIC and not art and dbid > 0:
+        if not art and dbid > 0:
             art = self._fetch_song_art(dbid)
 
         return {
             'id': dbid if dbid > 0 else -1,
             'file': file_path,
             'label': label,
-            'title': title or label,
+            'title': title,
             'artist': artist,
             'album': album,
             'duration': duration,
